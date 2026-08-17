@@ -190,16 +190,43 @@ function markSelfTagged(tabId) {
   setTimeout(() => selfTaggedTabs.delete(tabId), 15000); // onCreated fires almost immediately; just don't leak
 }
 
+// Unpins Houdini itself performs on a per-panel pin (hiding it, or clearing a
+// stale native pin during a restore). The onUpdated pinned-watcher below reads
+// a manual unpin as "user dropped the per-panel pin" and deletes the flag; it
+// must not do that for our own unpins, which keep the flag on purpose.
+const selfUnpinnedTabs = new Set();
+function markSelfUnpin(tabId) {
+  selfUnpinnedTabs.add(tabId);
+  setTimeout(() => selfUnpinnedTabs.delete(tabId), 15000);
+}
+
+// onCreated fires while tabs.create() is still in flight, so the tab id doesn't
+// exist yet at the point we'd want to mark it — markSelfTagged always loses that
+// race, and the listener tags the new tab with the *active* panel (and may even
+// close and recreate it to match that panel's container). During a restore that
+// silently drags every reopened tab into one panel. A depth counter closes the
+// window: while Houdini is creating tabs it tags itself, the generic listener
+// stands down entirely.
+let selfCreateDepth = 0;
+function beginSelfCreate() { selfCreateDepth++; }
+function endSelfCreate() { if (selfCreateDepth > 0) selfCreateDepth--; }
+function isSelfCreating() { return selfCreateDepth > 0; }
+
 // Create a tab explicitly for `panelId`, which may not be the active panel
 // (e.g. a snapshot restore or "move to panel" reopening tabs in the
 // background). Steers it into that panel's container and tags it, without
 // racing onCreated's generic active-panel tagging.
 async function createTabForPanel(panelId, opts) {
   const cookieStoreId = await containerForPanel(panelId);
-  const t = await browser.tabs.create({ ...opts, ...(cookieStoreId ? { cookieStoreId } : {}) });
-  markSelfTagged(t.id);
-  await browser.sessions.setTabValue(t.id, 'panel', panelId);
-  return t;
+  beginSelfCreate();
+  try {
+    const t = await browser.tabs.create({ ...opts, ...(cookieStoreId ? { cookieStoreId } : {}) });
+    markSelfTagged(t.id);
+    await browser.sessions.setTabValue(t.id, 'panel', panelId);
+    return t;
+  } finally {
+    endSelfCreate();
+  }
 }
 
 // Only reopen tabs whose URL can safely move containers. Privileged pages
@@ -464,6 +491,7 @@ async function switchPanel(targetPanel) {
   if (tabsToHide.length > 0) {
     // A pinned tab can't be hidden; unpin the leaving per-panel pins first.
     for (const id of toUnpinThenHide) {
+      markSelfUnpin(id);
       try { await browser.tabs.update(id, { pinned: false }); } catch {}
     }
     await saveAndUngroup(tabsToHide, allTabs);
@@ -717,6 +745,7 @@ async function captureState() {
   const { panels, activePanel } = await getPanels();
   const tabs = await browser.tabs.query({});
   const groupsOn = tabGroupsSupported();
+  const liveGroups = await liveGroupsByTab();
   const tabAssignments = [];
   for (const tab of tabs) {
     const panelId = await browser.sessions.getTabValue(tab.id, 'panel');
@@ -729,18 +758,21 @@ async function captureState() {
     // it live; hidden (non-active-panel) tabs carry it in their savedGroup value.
     let group = null;
     if (groupsOn) {
-      const liveGid = (tab.groupId != null && tab.groupId !== -1) ? tab.groupId : null;
-      if (liveGid != null) {
-        let title = '', color = '', collapsed = false;
-        try { const g = await browser.tabGroups.get(liveGid); title = g.title || ''; color = g.color || ''; collapsed = g.collapsed || false; } catch {}
-        group = { key: liveGid, title, color, collapsed };
-      } else {
+      const g = liveGroups.get(tab.id);
+      if (g) group = { key: g.key, title: g.title, color: g.color, collapsed: g.collapsed };
+      if (!group) {
         const saved = await browser.sessions.getTabValue(tab.id, 'savedGroup');
         if (saved) group = { key: saved.groupId, title: saved.title || '', color: saved.color || '', collapsed: saved.collapsed === true };
       }
     }
 
-    tabAssignments.push({ url: normalizeUrl(tab.url), panelId, title: tab.title || '', pinned: tab.pinned === true, panelPinned, group });
+    // `pinned` records pin *intent*, not the live native flag: a per-panel pin
+    // sitting in a non-active panel is natively unpinned (switchPanel unpins it
+    // before hiding), and capturing that raw false would make a restore drop the
+    // pin entirely.
+    const pinned = tab.pinned === true || panelPinned;
+
+    tabAssignments.push({ url: normalizeUrl(tab.url), panelId, title: tab.title || '', pinned, panelPinned, group });
   }
   return {
     timestamp: Date.now(),
@@ -770,9 +802,9 @@ async function takeSnapshot() {
 // recorded as session values (panelPinned / savedGroup) that switchPanel and
 // restoreGroups consume.
 async function reconcileTabState(tab, entry) {
-  const desiredGlobal = entry.pinned && !entry.panelPinned;
-
-  if (tabGroupsSupported()) {
+  // Snapshots written before pin/group capture existed say nothing about either.
+  // Leaving those tabs alone beats wiping state the snapshot never recorded.
+  if (entry.hasGroupInfo && tabGroupsSupported()) {
     // Drop any live native group and stale saved value, then record the wanted
     // group so switchPanel/restoreGroups can rebuild it from a clean slate.
     if (tab.groupId != null && tab.groupId !== -1) {
@@ -785,6 +817,10 @@ async function reconcileTabState(tab, entry) {
     }
   }
 
+  if (!entry.hasPinInfo) return;
+
+  const desiredGlobal = entry.pinned && !entry.panelPinned;
+
   if (entry.pinned && entry.panelPinned) {
     await browser.sessions.setTabValue(tab.id, 'panelPinned', true);
   } else {
@@ -794,6 +830,9 @@ async function reconcileTabState(tab, entry) {
   if (desiredGlobal) {
     if (!tab.pinned) { try { await browser.tabs.update(tab.id, { pinned: true }); } catch {} }
   } else if (tab.pinned) {
+    // Houdini's own unpin: keep the panelPinned flag just written above, which
+    // the onUpdated pinned-watcher would otherwise clear as a manual unpin.
+    markSelfUnpin(tab.id);
     try { await browser.tabs.update(tab.id, { pinned: false }); } catch {}
   }
 }
@@ -809,28 +848,45 @@ async function applySnapshot(snapshot) {
   const fallback = snapshot.activePanel;
 
   // Working list of snapshot entries; consumed as current tabs are matched.
+  // hasPinInfo/hasGroupInfo mark what this snapshot actually knows: entries
+  // from before those fields existed must not be read as "unpinned, ungrouped".
   const snapLeft = snapshot.tabAssignments.map(a => ({
     url: a.url,
     title: a.title || '',
     panelId: validIds.has(a.panelId) ? a.panelId : fallback,
     pinned: a.pinned === true,
     panelPinned: a.panelPinned === true,
-    group: a.group || null
+    group: a.group || null,
+    hasPinInfo: 'pinned' in a || 'panelPinned' in a,
+    hasGroupInfo: 'group' in a
   }));
 
   const currentTabs = await browser.tabs.query({});
   const toClose = [];
   const toRetag = []; // { tab, entry }
 
+  // Tabs are matched to entries by URL, which several tabs can share (the same
+  // page open in two panels, a pile of new-tab pages). Match same-panel tabs
+  // first so duplicates stay in the panel they're already in instead of being
+  // handed out in window order, which shuffles them between panels.
+  const panelOf = new Map();
   for (const tab of currentTabs) {
+    panelOf.set(tab.id, await browser.sessions.getTabValue(tab.id, 'panel'));
+  }
+
+  const take = (tab, samePanelOnly) => {
     const normalUrl = normalizeUrl(tab.url);
-    const matchIdx = snapLeft.findIndex(a => a.url === normalUrl);
-    if (matchIdx !== -1) {
-      toRetag.push({ tab, entry: snapLeft[matchIdx] });
-      snapLeft.splice(matchIdx, 1);
-    } else {
-      toClose.push(tab);
-    }
+    const idx = snapLeft.findIndex(a =>
+      a.url === normalUrl && (!samePanelOnly || a.panelId === panelOf.get(tab.id)));
+    if (idx === -1) return false;
+    toRetag.push({ tab, entry: snapLeft[idx] });
+    snapLeft.splice(idx, 1);
+    return true;
+  };
+
+  const unmatched = currentTabs.filter(tab => !take(tab, true));
+  for (const tab of unmatched) {
+    if (!take(tab, false)) toClose.push(tab);
   }
 
   // Remaining snapLeft entries have no current tab -> reopen (http/https only).
@@ -838,8 +894,12 @@ async function applySnapshot(snapshot) {
 
   // Surviving tabs: re-tag to their snapshot panel, then reconcile pin/group
   // state so a rollback also undoes pins and grouping, not just panel moves.
+  // `intended` is the restore's own record of where each tab belongs, checked
+  // again at the end: any later write that drags a tab elsewhere gets repaired.
+  const intended = new Map();
   for (const { tab, entry } of toRetag) {
     await browser.sessions.setTabValue(tab.id, 'panel', entry.panelId);
+    intended.set(tab.id, entry.panelId);
     await reconcileTabState(tab, entry);
   }
 
@@ -850,16 +910,24 @@ async function applySnapshot(snapshot) {
     let t;
     const cookieStoreId = await containerForPanel(panelId);
     const containerOpt = cookieStoreId ? { cookieStoreId } : {};
+    // Hold off the onCreated listener across create *and* tagging: it would
+    // otherwise claim the tab for the active panel, container-swap included.
+    beginSelfCreate();
     try {
-      // title must be non-empty or older Firefox silently drops the discarded
-      // flag and loads the page; fall back to the URL as the label.
-      t = await browser.tabs.create({ url, active: false, discarded: true, title: title || url, ...containerOpt });
-    } catch {
-      // Some URLs can't be created discarded (e.g. title mismatch); fall back.
-      t = await browser.tabs.create({ url, active: false, ...containerOpt });
+      try {
+        // title must be non-empty or older Firefox silently drops the discarded
+        // flag and loads the page; fall back to the URL as the label.
+        t = await browser.tabs.create({ url, active: false, discarded: true, title: title || url, ...containerOpt });
+      } catch {
+        // Some URLs can't be created discarded (e.g. title mismatch); fall back.
+        t = await browser.tabs.create({ url, active: false, ...containerOpt });
+      }
+      markSelfTagged(t.id); // panelId here is the snapshot's, not necessarily the active panel
+      await browser.sessions.setTabValue(t.id, 'panel', panelId);
+      intended.set(t.id, panelId);
+    } finally {
+      endSelfCreate();
     }
-    markSelfTagged(t.id); // panelId here is the snapshot's, not necessarily the active panel
-    await browser.sessions.setTabValue(t.id, 'panel', panelId);
 
     // Reapply the pin/group state the snapshot carried. A tab is either pinned
     // or grouped, never both, so these branches are exclusive.
@@ -898,7 +966,143 @@ async function applySnapshot(snapshot) {
   if (toClose.length > 0) await browser.tabs.remove(toClose.map(t => t.id));
 
   await switchPanel(snapshot.activePanel);
-  return { ok: true };
+  await applyVisibilityInOtherWindows(snapshot.activePanel);
+
+  // Tab tagging is spread across listeners that also fire during a restore, and
+  // a late write from one of them lands after the restore's own. Compare every
+  // tab against what this restore decided and put back anything that moved,
+  // then redo the show/hide with the corrected tags.
+  let drifted = 0;
+  for (const [tabId, panelId] of intended) {
+    let current;
+    try { current = await browser.sessions.getTabValue(tabId, 'panel'); }
+    catch { continue; } // tab is gone
+    if (current === panelId) continue;
+    await browser.sessions.setTabValue(tabId, 'panel', panelId);
+    drifted++;
+  }
+  if (drifted > 0) {
+    await switchPanel(snapshot.activePanel);
+    await applyVisibilityInOtherWindows(snapshot.activePanel);
+  }
+
+  // Report what the snapshot asked for against what the browser ended up with,
+  // so a restore that silently drops groups or pins is visible instead of being
+  // reported as a plain success.
+  const wantedGroups = new Set();
+  const panelSpread = new Set();
+  let wantedPins = 0, orphaned = 0;
+  for (const a of snapshot.tabAssignments) {
+    if (a.group && a.group.key != null) wantedGroups.add(a.panelId + '|' + a.group.key);
+    if (a.pinned) wantedPins++;
+    // Entries pointing at a panel the snapshot doesn't contain are dumped into
+    // the active panel — enough of them and the restore looks like it flattened
+    // every panel into one.
+    if (validIds.has(a.panelId)) panelSpread.add(a.panelId); else orphaned++;
+  }
+  const diag = await groupDiagnostics();
+  return {
+    ok: true,
+    tabs: toRetag.length + opened.length,
+    retagged: toRetag.length,
+    reopened: opened.length,
+    drifted,
+    closed: toClose.length,
+    groupsWanted: wantedGroups.size,
+    groupsNow: diag.nativeGroups + diag.parkedGroups,
+    pinsWanted: wantedPins,
+    pinsNow: await countPinned(),
+    panelsUsed: panelSpread.size,
+    panelsTotal: snapshot.panels.length,
+    orphaned,
+    visibility: await visibilityAudit(snapshot.activePanel)
+  };
+}
+
+// Which tabs ended up visible when they should not be, and why Firefox would
+// have refused to hide them. Panel assignment can be perfectly restored and the
+// browser still show every tab at once, which looks exactly like a restore that
+// dumped all tabs into one panel.
+async function visibilityAudit(targetPanel) {
+  const out = { shouldHide: 0, stillVisible: 0, becauseGrouped: 0, becausePinned: 0, becauseActive: 0, unexplained: 0, windows: 0 };
+  const live = await liveGroupsByTab();
+  const tabs = await browser.tabs.query({});
+  out.windows = new Set(tabs.map(t => t.windowId)).size;
+
+  for (const tab of tabs) {
+    const panelPinned = (await browser.sessions.getTabValue(tab.id, 'panelPinned')) === true;
+    if (tab.pinned && !panelPinned) continue; // global pin: belongs everywhere
+    const p = await browser.sessions.getTabValue(tab.id, 'panel');
+    if (p === targetPanel) continue;
+
+    out.shouldHide++;
+    if (tab.hidden) continue;
+    out.stillVisible++;
+    if (live.has(tab.id)) out.becauseGrouped++;
+    else if (tab.pinned) out.becausePinned++;
+    else if (tab.active) out.becauseActive++;
+    else out.unexplained++;   // nothing stopped the hide — tabs.hide() itself did nothing
+  }
+  return out;
+}
+
+// Tabs Houdini considers pinned: natively pinned, or flagged for a panel that
+// isn't showing right now.
+async function countPinned() {
+  let n = 0;
+  for (const tab of await browser.tabs.query({})) {
+    const panelPinned = (await browser.sessions.getTabValue(tab.id, 'panelPinned')) === true;
+    if (tab.pinned || panelPinned) n++;
+  }
+  return n;
+}
+
+// switchPanel only reshuffles the window in front of the user, but a restore
+// re-tags tabs in every window — without this, tabs in a second window keep
+// whatever visibility they happened to have and the restored panel division
+// only looks right in one window.
+async function applyVisibilityInOtherWindows(targetPanel) {
+  const currentWinTabs = await browser.tabs.query({ currentWindow: true });
+  const currentWinId = currentWinTabs.length ? currentWinTabs[0].windowId : null;
+
+  const byWindow = new Map();
+  for (const tab of await browser.tabs.query({})) {
+    if (tab.windowId === currentWinId) continue;
+    if (!byWindow.has(tab.windowId)) byWindow.set(tab.windowId, []);
+    byWindow.get(tab.windowId).push(tab);
+  }
+
+  for (const [, winTabs] of byWindow) {
+    const toShow = [], toPin = [], toHide = [];
+    for (const tab of winTabs) {
+      const panelPinned = (await browser.sessions.getTabValue(tab.id, 'panelPinned')) === true;
+      if (tab.pinned && !panelPinned) continue; // global pin: visible in every panel
+
+      const p = await browser.sessions.getTabValue(tab.id, 'panel');
+      if (p === targetPanel) {
+        toShow.push(tab.id);
+        if (panelPinned && !tab.pinned) toPin.push(tab.id);
+      } else if (!tab.active) {
+        // Firefox refuses to hide a window's active tab, so leave that one be.
+        if (tab.pinned) {
+          markSelfUnpin(tab.id);
+          try { await browser.tabs.update(tab.id, { pinned: false }); } catch {}
+        }
+        toHide.push(tab.id);
+      }
+    }
+    if (toShow.length > 0) {
+      await browser.tabs.show(toShow);
+      await restoreGroups(toShow);
+      for (const id of toPin) {
+        try { await browser.tabs.update(id, { pinned: true }); } catch {}
+      }
+    }
+    if (toHide.length > 0) {
+      await saveAndUngroup(toHide, winTabs);
+      await browser.tabs.hide(toHide);
+    }
+  }
 }
 
 async function rollbackSnapshot(index) {
@@ -1207,22 +1411,72 @@ function tabGroupsSupported() {
   return !!(browser.tabs && browser.tabs.group && browser.tabGroups);
 }
 
+// tabId -> group identity, for every tab sitting in a native group right now.
+// Read through tabGroups.query instead of each tab's own `groupId`, which the
+// API marks optional: a build that leaves it off would make every tab look
+// ungrouped and quietly strip grouping out of every snapshot. Falls back to
+// per-tab groupId if the group query comes up empty.
+async function liveGroupsByTab() {
+  const map = new Map();
+  if (!tabGroupsSupported()) return map;
+
+  let groups = [];
+  try { groups = await browser.tabGroups.query({}); } catch {}
+  for (const g of groups) {
+    let members = [];
+    try { members = await browser.tabs.query({ groupId: g.id }); } catch { continue; }
+    // One shared identity object per group: `key` is what clusters a group's
+    // tabs back together on restore.
+    const identity = { gid: g.id, key: 'live:' + g.id, title: g.title || '', color: g.color || '', collapsed: g.collapsed === true };
+    for (const m of members) map.set(m.id, identity);
+  }
+  if (map.size > 0) return map;
+
+  for (const tab of await browser.tabs.query({})) {
+    const gid = (tab.groupId != null && tab.groupId !== -1) ? tab.groupId : null;
+    if (gid == null) continue;
+    let title = '', color = '', collapsed = false;
+    try { const g = await browser.tabGroups.get(gid); title = g.title || ''; color = g.color || ''; collapsed = g.collapsed === true; } catch {}
+    map.set(tab.id, { gid, key: 'live:' + gid, title, color, collapsed });
+  }
+  return map;
+}
+
 // browser.tabs.hide() silently skips tabs that are inside a native tab group.
 // Before hiding, dissolve groups whose every member is being hidden; persist
 // group metadata in session storage so they can be reconstructed on show.
 async function saveAndUngroup(tabIdArray, allWinTabs) {
   if (!tabGroupsSupported()) return;
   const hideSet = new Set(tabIdArray);
+
+  // Group membership via tabGroups, with each tab's own (optional) groupId as
+  // the fallback — same reason as liveGroupsByTab: a tab that looks ungrouped
+  // never gets dissolved, and tabs.hide() then silently refuses to hide it.
+  const live = await liveGroupsByTab();
+  const gidOf = (t) => {
+    const g = live.get(t.id);
+    if (g) return g.gid;
+    return (t.groupId != null && t.groupId !== -1) ? t.groupId : null;
+  };
+
   const meta = new Map(); // groupId -> { title, color, collapsed, memberIds[] }
   for (const t of allWinTabs) {
-    if (hideSet.has(t.id) && t.groupId != null && t.groupId !== -1) {
-      if (!meta.has(t.groupId)) meta.set(t.groupId, { title: '', color: '', collapsed: false, memberIds: [] });
-      meta.get(t.groupId).memberIds.push(t.id);
+    const gid = gidOf(t);
+    if (gid == null || !hideSet.has(t.id)) continue;
+    if (!meta.has(gid)) {
+      const known = live.get(t.id);
+      meta.set(gid, {
+        title: known ? known.title : '',
+        color: known ? known.color : '',
+        collapsed: known ? known.collapsed : false,
+        memberIds: []
+      });
     }
+    meta.get(gid).memberIds.push(t.id);
   }
   for (const [gid, info] of meta) {
     // Skip groups that straddle panels — don't dissolve groups with visible members.
-    const allMembers = allWinTabs.filter(t => t.groupId === gid).map(t => t.id);
+    const allMembers = allWinTabs.filter(t => gidOf(t) === gid).map(t => t.id);
     if (!allMembers.every(id => hideSet.has(id))) continue;
     try {
       const g = await browser.tabGroups.get(gid);
@@ -1230,8 +1484,13 @@ async function saveAndUngroup(tabIdArray, allWinTabs) {
       info.color = g.color || '';
       info.collapsed = g.collapsed || false;
     } catch {}
+    // Key the saved group by a fresh id, not the native one: native group ids
+    // only live for the session, so a group hidden before a restart and one
+    // created after it can end up sharing an id — and restoreGroups would then
+    // rebuild both as a single merged group.
+    const key = 'saved:' + uid();
     for (const tid of info.memberIds) {
-      await browser.sessions.setTabValue(tid, 'savedGroup', { groupId: gid, title: info.title, color: info.color, collapsed: info.collapsed });
+      await browser.sessions.setTabValue(tid, 'savedGroup', { groupId: key, title: info.title, color: info.color, collapsed: info.collapsed });
     }
     try { await browser.tabs.ungroup(info.memberIds); } catch {}
   }
@@ -1244,23 +1503,75 @@ async function restoreGroups(tabIdArray) {
   for (const tid of tabIdArray) {
     const saved = await browser.sessions.getTabValue(tid, 'savedGroup');
     if (!saved) continue;
-    await browser.sessions.removeTabValue(tid, 'savedGroup');
     if (!byOriginGroup.has(saved.groupId))
       byOriginGroup.set(saved.groupId, { title: saved.title, color: saved.color, collapsed: saved.collapsed === true, tabIds: [] });
     byOriginGroup.get(saved.groupId).tabIds.push(tid);
   }
   for (const [, info] of byOriginGroup) {
+    let newGid;
+    const grouped = [];
     try {
-      const newGid = await browser.tabs.group({ tabIds: info.tabIds });
-      if (info.title || info.color) await browser.tabGroups.update(newGid, { title: info.title, color: info.color });
-      // Restore collapsed state last. Firefox refuses to collapse a group that
-      // holds the active tab, so this is best-effort and may no-op for the
-      // panel's focused group.
-      if (info.collapsed) {
-        try { await browser.tabGroups.update(newGid, { collapsed: true }); } catch {}
+      newGid = await browser.tabs.group({ tabIds: info.tabIds });
+      grouped.push(...info.tabIds);
+    } catch {
+      // One tab Firefox won't group (a still-loading restored tab, a tab that
+      // got pinned meanwhile) rejects the whole call. Rebuild the group from
+      // whatever does work rather than losing it for every member.
+      for (const tid of info.tabIds) {
+        try {
+          newGid = await browser.tabs.group(newGid == null ? { tabIds: tid } : { groupId: newGid, tabIds: tid });
+          grouped.push(tid);
+        } catch {}
       }
-    } catch {}
+      if (newGid == null) continue; // keep savedGroup so the next show can retry
+    }
+    // Only now is the group real; dropping the saved values earlier would lose
+    // the group for good if the calls above threw.
+    for (const tid of grouped) {
+      await browser.sessions.removeTabValue(tid, 'savedGroup');
+    }
+    try {
+      if (info.title || info.color) await browser.tabGroups.update(newGid, { title: info.title, color: info.color });
+    } catch {
+      // An unknown color (e.g. from an older snapshot) rejects the whole update;
+      // keep the group and at least set the title.
+      try { await browser.tabGroups.update(newGid, { title: info.title }); } catch {}
+    }
+    // Restore collapsed state last. Firefox refuses to collapse a group that
+    // holds the active tab, so this is best-effort and may no-op for the
+    // panel's focused group.
+    if (info.collapsed) {
+      try { await browser.tabGroups.update(newGid, { collapsed: true }); } catch {}
+    }
   }
+}
+
+// What grouping Houdini can actually see right now, to compare against what a
+// snapshot recorded: native groups Firefox reports, plus the groups parked in
+// session storage for tabs sitting in non-active panels. A snapshot should list
+// the sum of the two — anything less means capture is losing groups.
+async function groupDiagnostics() {
+  const out = { supported: tabGroupsSupported(), nativeGroups: 0, nativeTabs: 0, parkedGroups: 0, parkedTabs: 0, untracked: 0 };
+  if (!out.supported) return out;
+
+  const live = await liveGroupsByTab();
+  out.nativeTabs = live.size;
+  out.nativeGroups = new Set([...live.values()].map(g => g.key)).size;
+
+  const parked = new Set();
+  for (const tab of await browser.tabs.query({})) {
+    if (live.has(tab.id)) continue;
+    const saved = await browser.sessions.getTabValue(tab.id, 'savedGroup');
+    if (!saved) continue;
+    const panelId = await browser.sessions.getTabValue(tab.id, 'panel');
+    parked.add(panelId + '|' + saved.groupId);
+    out.parkedTabs++;
+    // A parked tab that is still visible was never really dissolved — Firefox
+    // refuses to hide grouped tabs, so this is a tab stuck in the wrong panel.
+    if (!tab.hidden && !tab.active) out.untracked++;
+  }
+  out.parkedGroups = parked.size;
+  return out;
 }
 
 async function getGroupSubtabs() {
@@ -1313,7 +1624,7 @@ async function groupSubtab(tab) {
 browser.tabs.onCreated.addListener(async (tab) => {
   // Houdini already created and fully tagged this tab itself (for a specific,
   // possibly non-active panel) — don't let the active-panel logic below touch it.
-  if (selfTaggedTabs.has(tab.id)) return;
+  if (selfTaggedTabs.has(tab.id) || isSelfCreating()) return;
 
   // Firefox fires onCreated for every tab it restores from the previous
   // session too, each already carrying its old panel tag in session storage
@@ -1365,6 +1676,7 @@ browser.runtime.onMessage.addListener(async (msg) => {
       return { snapshots: snapData.snapshots || [], ...snapSettings };
     }
     case 'updateSnapshotSettings': return updateSnapshotSettings(msg.period, msg.maxSnapshots);
+    case 'groupDiagnostics': return groupDiagnostics();
     case 'getGroupSetting': return { enabled: await getGroupSubtabs(), supported: tabGroupsSupported() };
     case 'setGroupSetting': return browser.storage.local.set({ groupSubtabs: msg.enabled === true });
     case 'exportData':   return exportData();
@@ -1436,10 +1748,13 @@ for (const ev of ['onActivated', 'onUpdated', 'onRemoved', 'onMoved']) {
 
 // If the user manually unpins a per-panel pin that's visible in the active panel,
 // respect it: drop the flag so we don't re-pin it on the next switch. Houdini's
-// own unpin-on-leave retags the tab to a non-active panel first, so it's excluded
-// by the panel === activePanel check.
+// own unpins are marked (markSelfUnpin) and skipped — a restore unpins a tab that
+// is already tagged to the active panel, which the panel check alone wouldn't catch.
 browser.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (changeInfo.pinned !== false) return;
+  // Our own unpin (leaving a panel, or a restore resetting native pin state):
+  // the flag is meant to survive it.
+  if (selfUnpinnedTabs.has(tabId)) { selfUnpinnedTabs.delete(tabId); return; }
   const panelPinned = (await browser.sessions.getTabValue(tabId, 'panelPinned')) === true;
   if (!panelPinned) return;
   const { activePanel } = await getPanels();

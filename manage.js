@@ -323,6 +323,75 @@ function fmtTime(ts) {
   });
 }
 
+// What a snapshot actually recorded beyond panel assignments. Snapshots taken
+// before 0.4.1 carry neither, and a rollback can only restore what is listed
+// here — so "0 group(s)" next to a window full of groups points at capture,
+// not at the rollback.
+function snapExtras(assignments) {
+  // Count groups per panel: a group only ever rebuilds within its own panel, and
+  // two panels can legitimately carry the same group key.
+  const groups = new Set();
+  let groupedTabs = 0, pins = 0;
+  for (const a of assignments) {
+    if (a.group && a.group.key != null) { groups.add(a.panelId + '|' + a.group.key); groupedTabs++; }
+    if (a.pinned) pins++;
+  }
+  const known = assignments.some(a => 'group' in a || 'pinned' in a);
+  if (!known) return ' · panels only (pre-0.4.1)';
+  const parts = [];
+  if (groups.size) parts.push(`${groups.size} group(s) / ${groupedTabs} tab(s)`);
+  if (pins) parts.push(`${pins} pinned`);
+  return parts.length ? ' · ' + parts.join(' · ') : '';
+}
+
+// How a snapshot's tabs are split across its panels. A snapshot that already
+// piles every tab into one panel cannot restore a division it never recorded,
+// so this says whether a flat result came from the rollback or from the capture.
+function snapSplit(snap) {
+  const counts = new Map();
+  let orphaned = 0;
+  const known = new Map(snap.panels.map(p => [p.id, p]));
+  for (const a of snap.tabAssignments) {
+    if (!known.has(a.panelId)) { orphaned++; continue; }
+    counts.set(a.panelId, (counts.get(a.panelId) || 0) + 1);
+  }
+  const parts = snap.panels.map(p => `${p.icon || '📄'} ${counts.get(p.id) || 0}`);
+  if (orphaned) parts.push(`❔ ${orphaned} orphaned`);
+  return parts.join('   ');
+}
+
+// What the restore asked for vs what the browser ended up with. Mismatched
+// counts say the restore ran but could not put something back.
+function restoreReport(res) {
+  const bits = [`Rolled back: ${res.tabs} tab(s) restored`];
+  if (res.reopened) bits.push(`${res.retagged} kept / ${res.reopened} reopened`);
+  if (res.closed) bits.push(`${res.closed} closed`);
+  if (res.drifted) bits.push(`${res.drifted} tag(s) repaired`);
+  if (res.panelsTotal)
+    bits.push(`spread over ${res.panelsUsed}/${res.panelsTotal} panel(s)`);
+  if (res.orphaned) bits.push(`${res.orphaned} tab(s) had no panel in the snapshot`);
+  if (res.groupsWanted || res.groupsNow)
+    bits.push(`groups ${res.groupsNow}/${res.groupsWanted}`);
+  if (res.pinsWanted || res.pinsNow)
+    bits.push(`pinned ${res.pinsNow}/${res.pinsWanted}`);
+
+  const v = res.visibility;
+  if (v) {
+    if (v.windows > 1) bits.push(`${v.windows} windows`);
+    if (v.stillVisible) {
+      const why = [];
+      if (v.becauseGrouped) why.push(`${v.becauseGrouped} grouped`);
+      if (v.becausePinned) why.push(`${v.becausePinned} pinned`);
+      if (v.becauseActive) why.push(`${v.becauseActive} active`);
+      if (v.unexplained) why.push(`${v.unexplained} tabs.hide() did nothing`);
+      bits.push(`⚠ ${v.stillVisible}/${v.shouldHide} tab(s) would not hide (${why.join(', ')})`);
+    } else {
+      bits.push(`${v.shouldHide} tab(s) hidden`);
+    }
+  }
+  return bits.join(' · ');
+}
+
 function renderSnapshots(snapshots) {
   const list = document.getElementById('snapList');
   if (!snapshots.length) {
@@ -342,8 +411,12 @@ function renderSnapshots(snapshots) {
     timeDiv.textContent = fmtTime(snap.timestamp);
     const metaDiv = document.createElement('div');
     metaDiv.className = 'snap-item-meta';
-    metaDiv.textContent = `${snap.panels.length} panel(s) · ${snap.tabAssignments.length} tab(s)`;
-    infoDiv.append(timeDiv, metaDiv);
+    metaDiv.textContent = `${snap.panels.length} panel(s) · ${snap.tabAssignments.length} tab(s)` +
+                          snapExtras(snap.tabAssignments);
+    const splitDiv = document.createElement('div');
+    splitDiv.className = 'snap-item-meta';
+    splitDiv.textContent = snapSplit(snap);
+    infoDiv.append(timeDiv, metaDiv, splitDiv);
     const rollbackBtn = document.createElement('button');
     rollbackBtn.className = 'secondary snap-rollback';
     rollbackBtn.dataset.idx = idx;
@@ -362,7 +435,7 @@ function renderSnapshots(snapshots) {
       if (!confirm(`Roll back to snapshot from ${fmtTime(snapshots[idx].timestamp)}?\nThis replaces current panels and re-tags all tabs.`)) return;
       const res = await send({ cmd: 'rollbackSnapshot', index: idx });
       snapResult.className = res.ok ? 'ok' : 'err';
-      snapResult.textContent = res.ok ? 'Rolled back.' : (res.error || 'Rollback failed.');
+      snapResult.textContent = res.ok ? restoreReport(res) : (res.error || 'Rollback failed.');
       await loadSnapshots();
     });
   });
@@ -381,6 +454,23 @@ async function loadSnapshots() {
   document.getElementById('snapPeriod').value = res.period;
   document.getElementById('snapMax').value = res.maxSnapshots;
   renderSnapshots(res.snapshots);
+  await loadGroupDiagnostics();
+}
+
+// Live grouping, for comparison with what the newest snapshot above recorded.
+async function loadGroupDiagnostics() {
+  const el = document.getElementById('snapDiag');
+  if (!el) return;
+  const d = await send({ cmd: 'groupDiagnostics' });
+  if (!d || !d.supported) {
+    el.textContent = 'This Firefox has no tab-groups API — groups are not tracked.';
+    return;
+  }
+  const total = d.nativeGroups + d.parkedGroups;
+  el.textContent =
+    `Right now: ${total} group(s) — ${d.nativeGroups} open in this panel ` +
+    `(${d.nativeTabs} tab(s)), ${d.parkedGroups} parked in other panels (${d.parkedTabs} tab(s))` +
+    (d.untracked ? ` · ${d.untracked} tab(s) stuck visible outside their panel` : '');
 }
 
 document.getElementById('snapSaveBtn').addEventListener('click', async () => {
