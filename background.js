@@ -1152,7 +1152,7 @@ async function rebuildTabMenu() {
 }
 
 if (browser.menus) {
-  browser.menus.onClicked.addListener((info, tab) => {
+  browser.menus.onClicked.addListener(async (info, tab) => {
     if (!tab || typeof info.menuItemId !== 'string') return;
 
     if (info.menuItemId === 'houdini-pin-toggle') {
@@ -1162,10 +1162,22 @@ if (browser.menus) {
 
     if (!info.menuItemId.startsWith('houdini-move:')) return;
     const panelId = info.menuItemId.slice('houdini-move:'.length);
-    // info.selectedTabIds contains all highlighted tabs (Firefox 63+); fall back to single tab.
-    const tabIds = (Array.isArray(info.selectedTabIds) && info.selectedTabIds.length > 0)
-      ? info.selectedTabIds
-      : [tab.id];
+
+    // A Firefox multi-selection is the set of highlighted tabs; query it live
+    // rather than trusting info.selectedTabIds, which isn't reliably populated
+    // on a submenu click. Only bulk-move when the right-clicked tab is part of
+    // the selection — right-clicking a tab outside it should move just that one.
+    let tabIds = [tab.id];
+    try {
+      const highlighted = await browser.tabs.query({ windowId: tab.windowId, highlighted: true });
+      const ids = highlighted.map(t => t.id);
+      if (ids.length > 1 && ids.includes(tab.id)) {
+        tabIds = ids;
+      } else if (Array.isArray(info.selectedTabIds) && info.selectedTabIds.length > 1 && info.selectedTabIds.includes(tab.id)) {
+        tabIds = info.selectedTabIds;
+      }
+    } catch {}
+
     moveTabsToPanel(tabIds, panelId);
   });
 
