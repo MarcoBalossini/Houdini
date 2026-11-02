@@ -151,6 +151,148 @@ groupToggle.addEventListener('change', () => {
   send({ cmd: 'setGroupSetting', enabled: groupToggle.checked });
 });
 
+// --- Memory (per-panel unload profiles) ----------------------------------
+
+const memList = document.getElementById('memoryList');
+const MEMORY_DEFAULTS = { unload: false, delay: 10, mode: 'balanced', keepTop: 3, keepLast: true };
+const MEMORY_MODES = [
+  ['aggressive', 'Aggressive'],
+  ['balanced', 'Balanced'],
+  ['relaxed', 'Relaxed'],
+  ['fixed', 'Fixed number']
+];
+const memPreviewEls = new Map(); // panelId -> { heat, preview }
+
+function heatLabel({ heat, grace }) {
+  if (grace) return 'new';
+  if (heat < 0.05) return 'unused';
+  return (heat < 0.5 ? 'warm' : 'hot') + ` · ${Math.round(heat * 100)}%`;
+}
+
+async function refreshMemoryPreview() {
+  const preview = await send({ cmd: 'memoryPreview' });
+  for (const [id, els] of memPreviewEls) {
+    const p = preview && preview[id];
+    if (!p) continue;
+    els.heat.textContent = heatLabel(p);
+    els.heat.title = 'How much you use this panel lately, relative to your most used one';
+    els.preview.textContent = p.tabs
+      ? `If hidden now: keeps ${p.keep} of ${p.tabs} tab(s) loaded · ${p.loaded} loaded at the moment`
+      : 'No tabs yet';
+  }
+}
+
+function numberInput(value, min, max) {
+  const el = document.createElement('input');
+  el.type = 'number';
+  el.min = min;
+  el.max = max;
+  el.value = value;
+  return el;
+}
+
+function labelled(className, ...parts) {
+  const label = document.createElement('label');
+  if (className) label.className = className;
+  label.append(...parts.map(x => typeof x === 'string' ? document.createTextNode(x) : x));
+  return label;
+}
+
+async function loadMemory() {
+  const { panels } = await send({ cmd: 'getPanels' });
+  memList.innerHTML = '';
+  memPreviewEls.clear();
+  for (const p of panels) {
+    const m = { ...MEMORY_DEFAULTS, ...(p.memory || {}) };
+    const row = document.createElement('div');
+    row.className = 'mem-row';
+
+    const name = document.createElement('span');
+    name.className = 'mem-name';
+    name.textContent = `${p.icon || '📄'} ${p.name}`;
+    const heat = document.createElement('span');
+    heat.className = 'mem-heat';
+
+    const unload = document.createElement('input');
+    unload.type = 'checkbox';
+    unload.checked = m.unload;
+    const unloadLabel = labelled('toggle', unload, 'Unload');
+
+    const delay = numberInput(m.delay, 0, 1440);
+    const delayLabel = labelled('', 'after', delay, 'min hidden');
+    delayLabel.title = '0 unloads as soon as you leave the panel';
+
+    const mode = document.createElement('select');
+    for (const [value, text] of MEMORY_MODES) {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = text;
+      mode.appendChild(o);
+    }
+    mode.value = m.mode;
+    const modeLabel = labelled('', 'keep', mode);
+    modeLabel.title = 'Aggressive / Balanced / Relaxed keep the tabs that cover a share of how ' +
+      'you use the panel: more for panels you use a lot, nothing for panels you never open. ' +
+      'Fixed number keeps the N most visited tabs regardless.';
+
+    const top = numberInput(m.keepTop, 0, 50);
+    const topLabel = labelled('', top, 'most visited');
+
+    const last = document.createElement('input');
+    last.type = 'checkbox';
+    last.checked = m.keepLast;
+    const lastLabel = labelled('toggle', last, '+ last active');
+
+    const preview = document.createElement('div');
+    preview.className = 'mem-preview';
+
+    // The keep options only mean something while unloading is on; the
+    // number only in fixed mode.
+    const paint = () => {
+      const off = !unload.checked;
+      delay.disabled = mode.disabled = top.disabled = last.disabled = off;
+      for (const el of [delayLabel, modeLabel, topLabel, lastLabel]) el.classList.toggle('dim', off);
+      topLabel.style.display = mode.value === 'fixed' ? '' : 'none';
+    };
+    paint();
+
+    const save = async () => {
+      await send({ cmd: 'setPanelMemory', id: p.id, memory: {
+        unload: unload.checked, delay: delay.value, mode: mode.value,
+        keepTop: top.value, keepLast: last.checked
+      } });
+      refreshMemoryPreview();
+    };
+    unload.addEventListener('change', () => { paint(); save(); });
+    mode.addEventListener('change', () => { paint(); save(); });
+    for (const el of [delay, top, last]) el.addEventListener('change', save);
+
+    // Line 1: which panel + the switch; line 2: what the switch does;
+    // line 3: what it would do right now.
+    const head = document.createElement('div');
+    head.className = 'mem-head';
+    const title = document.createElement('div');
+    title.className = 'mem-title';
+    title.append(name, heat);
+    head.append(title, unloadLabel);
+    const opts = document.createElement('div');
+    opts.className = 'mem-opts';
+    opts.append(delayLabel, modeLabel, topLabel, lastLabel);
+    row.append(head, opts, preview);
+    memList.appendChild(row);
+    memPreviewEls.set(p.id, { heat, preview });
+  }
+  refreshMemoryPreview();
+}
+
+// Follow panel edits made in the popup (added, renamed, removed). Skipped while
+// a control here has focus: that change came from this page and is already shown.
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.panels && !memList.contains(document.activeElement)) loadMemory();
+});
+
+loadMemory();
+
 // --- Keyboard shortcuts (editable) ---------------------------------------
 
 const scList = document.getElementById('shortcuts');

@@ -30,6 +30,7 @@ Hidden tabs aren't closed — they keep their state and reappear the moment you 
 | **Panels** | Group tabs into named, icon-tagged panels. Switch to focus one; the rest hide. |
 | **Panel colors** | Give a panel a color and the whole browser chrome (tab bar, toolbar, URL bar, sidebar, menus) tints to match while it's active. |
 | **Panel containers** | Link a panel to a Firefox container; every tab opened in that panel — new or existing — lives in it. |
+| **Memory profiles** | Per panel, unload tabs hidden for a while, keeping the ones you actually use — more for busy panels, none for unused ones. |
 | **Toolbar popup** | Click a panel to switch; add, rename, recolor, reorder (drag) and remove inline. |
 | **Dark & light theme** | Popup and settings follow your system theme, with a manual override. |
 | **Cross-panel search** | Find a tab in _any_ panel by title or URL; jump to it and Houdini switches panels for you. |
@@ -56,6 +57,34 @@ Unlinking a container (pick "None") moves the panel's tabs back to the default c
 Moving a tab between containers means closing and reopening it — Houdini keeps its position, pinned/hidden
 state and tab-group membership, and loads it lazily unless it's the tab on screen, so linking a container
 to a busy panel doesn't stall the browser.
+
+### Memory profiles
+
+Hidden tabs stay loaded by default, so a big panel you're not looking at still holds its memory.
+In **Settings → Memory** you can turn on **Unload** per panel. Once that panel has been out of sight for
+a set delay (10 minutes by default, 0 for right away), Houdini unloads the tabs you're unlikely to need.
+Returning to the panel before the delay runs out cancels the unload, so flicking between panels costs
+nothing.
+
+What stays loaded follows how you actually use things. Houdini tracks, with recent use counting more:
+
+- **per tab** — visits (a few seconds or more on the tab) and active time,
+- **per panel** — time spent in it, relative to your most used panel.
+
+Pick how much to keep per panel:
+
+| Mode | Keeps |
+| --- | --- |
+| **Aggressive / Balanced / Relaxed** | The fewest tabs that account for a share of your use of the panel. The share grows with how much you use the panel (Balanced: 50% for a barely used panel up to 90% for your busiest); a panel you never open keeps nothing. Never more than about 2·√(tabs), so a 200-tab panel keeps at most ~28 and a 9-tab one at most 6. |
+| **Fixed number** | The N most visited tabs. |
+
+On top of that: the tab you **last had open** in the panel (optional), any tab you right-click →
+**Keep loaded when panel is hidden**, and tabs playing audio. New panels count as in use for their first
+two days. Each panel's row shows how used it is and what it would keep if hidden right now.
+
+Active time is only counted while you're doing something in Firefox (switching tabs, navigating,
+focusing a window), so time away from the computer doesn't inflate it. Unloaded tabs keep their
+position, history and group, and reload when you open them.
 
 ### Cross-panel tab search
 

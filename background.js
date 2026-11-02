@@ -40,6 +40,7 @@ async function savePanels(panels) {
   await browser.storage.local.set({ panels });
   panelsCache = panels;
   rebuildTabMenu(); // panel list changed -> refresh the right-click menu
+  syncUnloadAlarm(panels).catch(() => {}); // a memory profile may have changed
 }
 
 // --- Panel color theming ----------------------------------------------------
@@ -499,11 +500,397 @@ async function switchPanel(targetPanel) {
   }
 
   notifyChanged();
+
+  // Memory profiles: start the leaving panel's unload countdown, cancel the
+  // arriving one's, and unload whatever is already due (delay 0). Not awaited:
+  // the switch itself is done, and discarding is invisible to the user.
+  // The time since the last activity mark belongs to the panel being left.
+  noteActivity();
+  markPanelsHidden(prevPanel, targetPanel)
+    .then(() => unloadDuePanels())
+    .catch(() => {});
+}
+
+// --- Memory profiles --------------------------------------------------------
+// Hidden tabs stay fully loaded unless their panel opts in: a panel may carry
+// `memory: { unload, delay, mode, keepTop, keepLast }`. Once such a panel has
+// been hidden for `delay` minutes, its tabs are discarded (unloaded, but kept
+// in place with their history) except the ones planKeep picks:
+//   - tabs flagged by hand via the tab menu (session value `keepLoaded`),
+//   - in the auto modes, the fewest top-scored tabs that together cover a
+//     share of the panel's usage. The share grows with how much the panel
+//     itself is used ("heat"), so a panel you never open keeps nothing and a
+//     busy one keeps most of what you touch; capped at 2·sqrt(n) tabs so a
+//     panel with usage spread thin can't keep everything,
+//   - in 'fixed' mode, simply the `keepTop` highest-scored tabs,
+//   - the tab last active in the panel, when `keepLast` is set.
+// The delay is what makes this cheap: a quick look at another panel and back
+// costs nothing, only panels you've really left give their memory back.
+//
+// Usage is measured two ways, both decaying so old habits fade:
+//   - per tab, session value `visits` = { s: visits, m: active minutes, t },
+//     a visit counting once the tab stayed active for VISIT_DWELL_MS;
+//   - per panel, storage `panelUse` = { [panelId]: { s: active minutes, t } }.
+// Active time is credited on user activity (tab switch, navigation, window
+// focus): the gap since the previous event goes to the tab and panel that were
+// in front, capped at ACTIVITY_GAP_CAP_MS, so time spent away from the
+// computer isn't counted and no idle permission is needed.
+
+const VISIT_HALF_LIFE_MS = 48 * 60 * 60 * 1000;
+const PANEL_HALF_LIFE_MS = 3 * 24 * 60 * 60 * 1000;
+const VISIT_DWELL_MS = 3000;
+const MINUTES_PER_VISIT = 5;                   // 5 active minutes weigh like one visit
+const ACTIVITY_GAP_CAP_MS = 10 * 60 * 1000;
+const ACTIVITY_MIN_STEP_MS = 15 * 1000;        // throttle: don't write more often than this
+const PANEL_GRACE_MS = 2 * 24 * 60 * 60 * 1000; // new panels / fresh tracking count as warm
+const GRACE_HEAT = 0.5;
+const COLD_HEAT = 0.05;
+const RETRIM_MS = 6 * 60 * 60 * 1000;          // re-plan a trimmed panel as it cools
+const MAX_KEEP_TOP = 50;
+const DEFAULT_UNLOAD_DELAY = 10; // minutes
+const MAX_UNLOAD_DELAY = 24 * 60;
+const UNLOAD_ALARM = 'houdini-unload';
+// Usage share to keep: base + span * heat.
+const KEEP_PRESETS = {
+  aggressive: { base: 0.3, span: 0.4 },
+  balanced:   { base: 0.5, span: 0.4 },
+  relaxed:    { base: 0.7, span: 0.3 }
+};
+const MEMORY_MODES = [...Object.keys(KEEP_PRESETS), 'fixed'];
+
+const decay = (x, dt, halfLife) => x * Math.pow(0.5, Math.max(0, dt) / halfLife);
+
+// One number per tab: visits plus active time, both decayed to `now`.
+function visitScore(v, now) {
+  if (!v || typeof v.t !== 'number') return 0;
+  const s = typeof v.s === 'number' ? v.s : 0;
+  const m = typeof v.m === 'number' ? v.m : 0;
+  return decay(s + m / MINUTES_PER_VISIT, now - v.t, VISIT_HALF_LIFE_MS);
+}
+
+// Fold `visits` and `minutes` into a tab's record, decaying the old values.
+async function bumpTab(tabId, visits, minutes) {
+  const now = Date.now();
+  try {
+    const v = await browser.sessions.getTabValue(tabId, 'visits');
+    const dt = v && typeof v.t === 'number' ? now - v.t : 0;
+    const s = decay((v && v.s) || 0, dt, VISIT_HALF_LIFE_MS) + visits;
+    const m = decay((v && v.m) || 0, dt, VISIT_HALF_LIFE_MS) + minutes;
+    await browser.sessions.setTabValue(tabId, 'visits', { s, m, t: now });
+  } catch {} // tab closed meanwhile
+}
+
+// Queued behind activity credits: both rewrite the same `visits` record, and
+// two overlapping read-modify-writes would drop one of them.
+function recordVisit(tabId) { return queueActivity(() => bumpTab(tabId, 1, 0)); }
+
+// A visit counts only once the tab has stayed active for VISIT_DWELL_MS, so
+// Ctrl+Tab-ing past a tab doesn't rank it. Any later activation in the same
+// window cancels the pending count.
+const visitTimers = new Map(); // windowId -> timeout id
+browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
+  clearTimeout(visitTimers.get(windowId));
+  visitTimers.set(windowId, setTimeout(() => {
+    visitTimers.delete(windowId);
+    recordVisit(tabId);
+  }, VISIT_DWELL_MS));
+  noteActivity(tabId);
+});
+
+// --- active-time tracking ---
+
+// The last activity mark { at, tabId, panel } has to outlive the event page,
+// which unloads after ~30s idle: storage.session where available (kept in
+// memory by Firefox, never written to disk), storage.local otherwise.
+const activityStore = (browser.storage && browser.storage.session) || browser.storage.local;
+
+// Serialized: two overlapping credits would both claim the same gap.
+let activityChain = Promise.resolve();
+function queueActivity(fn) {
+  activityChain = activityChain.then(fn).catch(() => {});
+  return activityChain;
+}
+function noteActivity(tabId, away = false) {
+  return queueActivity(() => creditActivity(tabId, away));
+}
+
+async function creditActivity(tabId, away) {
+  const now = Date.now();
+  const panel = activePanelCache || (await getPanels()).activePanel;
+  if (tabId === undefined && !away) {
+    const [t] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
+    tabId = t ? t.id : null;
+  }
+  const { activity: last } = await activityStore.get('activity');
+  const next = away ? null : { at: now, tabId, panel };
+
+  if (last && !away && last.tabId === tabId && last.panel === panel &&
+      now - last.at < ACTIVITY_MIN_STEP_MS) return; // nothing worth a write yet
+
+  if (last) {
+    const minutes = Math.min(now - last.at, ACTIVITY_GAP_CAP_MS) / 60000;
+    if (minutes > 0) {
+      if (last.tabId != null) await bumpTab(last.tabId, 0, minutes);
+      if (last.panel) await creditPanel(last.panel, minutes, now);
+    }
+  }
+  await activityStore.set({ activity: next });
+}
+
+async function creditPanel(panelId, minutes, now) {
+  const d = await browser.storage.local.get(['panelUse', 'usageSince']);
+  const use = (d.panelUse && typeof d.panelUse === 'object') ? d.panelUse : {};
+  const u = use[panelId];
+  use[panelId] = { s: (u ? decay(u.s, now - u.t, PANEL_HALF_LIFE_MS) : 0) + minutes, t: now };
+  const update = { panelUse: use };
+  if (d.usageSince == null) update.usageSince = now;
+  await browser.storage.local.set(update);
+}
+
+// Navigation inside the tab you're reading is activity too; without it, a long
+// read in one tab would look like time away.
+browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url && tab && tab.active) noteActivity(tabId);
+}, { properties: ['url'] });
+
+// Firefox losing focus (another app in front) stops the clock.
+if (browser.windows && browser.windows.onFocusChanged) {
+  browser.windows.onFocusChanged.addListener((windowId) => {
+    noteActivity(undefined, windowId === browser.windows.WINDOW_ID_NONE);
+  });
+}
+
+// panelId -> heat in 0..1: decayed active time relative to the most used
+// panel, so a week away cools every panel alike instead of freezing them all.
+// Panels younger than PANEL_GRACE_MS (and every panel while tracking itself is
+// that young) count as at least warm: no history isn't the same as unused.
+async function panelHeats(panels, now) {
+  const d = await browser.storage.local.get(['panelUse', 'usageSince']);
+  const use = d.panelUse || {};
+  const raw = new Map(panels.map(p => {
+    const u = use[p.id];
+    return [p.id, u ? decay(u.s, now - u.t, PANEL_HALF_LIFE_MS) : 0];
+  }));
+  const max = Math.max(0, ...raw.values());
+  const heats = new Map();
+  for (const p of panels) {
+    let h = max > 0 ? raw.get(p.id) / max : 0;
+    const born = Math.max(p.created || 0, d.usageSince || now);
+    const inGrace = now - born < PANEL_GRACE_MS;
+    if (inGrace) h = Math.max(h, GRACE_HEAT);
+    heats.set(p.id, { heat: h, grace: inGrace && raw.get(p.id) === 0 });
+  }
+  return heats;
+}
+
+// Which of a panel's tabs stay loaded. `tabs` = [{ id, keep, score }], every
+// tab of the panel (loaded or not: unloaded ones still carry usage share).
+function planKeep(tabs, profile, heat, lastActiveId) {
+  const kept = new Set(tabs.filter(x => x.keep).map(x => x.id));
+  const mode = MEMORY_MODES.includes(profile.mode) ? profile.mode : 'balanced';
+  const hasLast = lastActiveId != null && tabs.some(x => x.id === lastActiveId);
+
+  if (mode === 'fixed') {
+    if (profile.keepLast && hasLast) kept.add(lastActiveId);
+    // A never-visited tab (score 0) isn't "visited" at all, so it never claims a slot.
+    tabs.filter(x => !kept.has(x.id) && x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, profile.keepTop || 0)
+      .forEach(x => kept.add(x.id));
+    return kept;
+  }
+
+  if (heat < COLD_HEAT) return kept; // a panel you don't use keeps only hand-picked tabs
+  if (profile.keepLast && hasLast) kept.add(lastActiveId);
+
+  const { base, span } = KEEP_PRESETS[mode];
+  const coverage = Math.min(1, base + span * heat);
+  const total = tabs.reduce((a, x) => a + x.score, 0);
+  if (total <= 0) return kept;
+  const cap = Math.ceil(2 * Math.sqrt(tabs.length));
+  // Tabs kept anyway already cover their share.
+  let covered = tabs.filter(x => kept.has(x.id)).reduce((a, x) => a + x.score, 0);
+  let picked = 0;
+  for (const x of tabs.filter(x => !kept.has(x.id) && x.score > 0).sort((a, b) => b.score - a.score)) {
+    if (covered / total >= coverage || picked >= cap) break;
+    kept.add(x.id);
+    covered += x.score;
+    picked++;
+  }
+  return kept;
+}
+
+function sanitizeMemory(memory) {
+  const delay = parseInt(memory.delay, 10);
+  return {
+    unload: memory.unload === true,
+    delay: Math.max(0, Math.min(MAX_UNLOAD_DELAY, Number.isNaN(delay) ? DEFAULT_UNLOAD_DELAY : delay)),
+    mode: MEMORY_MODES.includes(memory.mode) ? memory.mode : 'balanced',
+    keepTop: Math.max(0, Math.min(MAX_KEEP_TOP, parseInt(memory.keepTop, 10) || 0)),
+    keepLast: memory.keepLast !== false
+  };
+}
+
+async function setPanelMemory(id, memory) {
+  const { panels } = await getPanels();
+  const panel = panels.find(p => p.id === id);
+  if (!panel || !memory) return;
+  panel.memory = sanitizeMemory(memory);
+  await savePanels(panels);
+  await forgetTrim([id]); // new rules: plan the panel again
+}
+
+async function setKeepLoaded(tabId, keep) {
+  if (keep) await browser.sessions.setTabValue(tabId, 'keepLoaded', true);
+  else await browser.sessions.removeTabValue(tabId, 'keepLoaded');
+}
+
+// panelId -> when it was last hidden. Kept in storage, not memory: the
+// countdown has to survive the event page unloading between alarm ticks.
+async function getHiddenSince() {
+  const d = await browser.storage.local.get('hiddenSince');
+  return (d.hiddenSince && typeof d.hiddenSince === 'object') ? d.hiddenSince : {};
+}
+
+// panelId -> when unloadDuePanels last trimmed it. A trimmed hidden panel
+// can't load tabs by itself, so later ticks skip it instead of re-reading
+// every hidden tab each minute — until it's shown again, gets new tabs, its
+// profile changes, or RETRIM_MS passes and it may have cooled further.
+async function getTrimmed() {
+  const d = await browser.storage.local.get('trimmedAt');
+  return (d.trimmedAt && typeof d.trimmedAt === 'object') ? d.trimmedAt : {};
+}
+
+async function forgetTrim(panelIds) {
+  const trimmed = await getTrimmed();
+  let changed = false;
+  for (const id of panelIds) if (id in trimmed) { delete trimmed[id]; changed = true; }
+  if (changed) await browser.storage.local.set({ trimmedAt: trimmed });
+}
+
+// Start the countdown for the panel being left (always fresh: an old entry
+// from an earlier visit would make it due at once) and cancel the arriving one.
+async function markPanelsHidden(prevPanel, targetPanel) {
+  if (prevPanel === targetPanel) return;
+  const since = await getHiddenSince();
+  if (prevPanel) since[prevPanel] = Date.now();
+  delete since[targetPanel];
+  if (panelsCache) { // drop countdowns of panels that no longer exist
+    for (const id of Object.keys(since)) if (!panelsCache.some(p => p.id === id)) delete since[id];
+  }
+  await browser.storage.local.set({ hiddenSince: since });
+  await forgetTrim([prevPanel, targetPanel]);
+}
+
+// The alarm only exists while some panel unloads; otherwise nothing wakes the
+// background for it.
+async function syncUnloadAlarm(panels) {
+  const wanted = panels.some(p => p.memory && p.memory.unload);
+  const existing = await browser.alarms.get(UNLOAD_ALARM);
+  if (wanted && !existing) browser.alarms.create(UNLOAD_ALARM, { periodInMinutes: 1 });
+  else if (!wanted && existing) await browser.alarms.clear(UNLOAD_ALARM);
+}
+
+// Every tab Houdini could unload for a panel, with what planKeep needs.
+// Global pins (pinned without the per-panel flag) are never hidden: skipped.
+async function panelTabInfo(tabs, now) {
+  const info = await Promise.all(tabs.map(async (t) => {
+    const [panel, keep, visits, panelPinned] = await Promise.all([
+      browser.sessions.getTabValue(t.id, 'panel'),
+      browser.sessions.getTabValue(t.id, 'keepLoaded'),
+      browser.sessions.getTabValue(t.id, 'visits'),
+      t.pinned ? browser.sessions.getTabValue(t.id, 'panelPinned') : false
+    ]);
+    if (t.pinned && panelPinned !== true) return null;
+    return { id: t.id, tab: t, panel, keep: keep === true, score: visitScore(visits, now) };
+  }));
+  const byPanel = new Map();
+  for (const x of info) {
+    if (!x) continue;
+    if (!byPanel.has(x.panel)) byPanel.set(x.panel, []);
+    byPanel.get(x.panel).push(x);
+  }
+  return byPanel;
+}
+
+// Discard the hidden tabs of every panel whose delay has run out, keeping
+// what its memory profile keeps.
+async function unloadDuePanels() {
+  const panels = panelsCache || (await getPanels()).panels;
+  const activePanel = activePanelCache || (await getPanels()).activePanel;
+  const profiles = new Map();
+  for (const p of panels) {
+    if (p.id !== activePanel && p.memory && p.memory.unload) profiles.set(p.id, p.memory);
+  }
+  if (profiles.size === 0) return;
+
+  // A hidden panel with no countdown yet (unloading just turned on, a restore,
+  // a fresh browser session) starts one now rather than unloading at once.
+  const now = Date.now();
+  const [since, trimmed] = await Promise.all([getHiddenSince(), getTrimmed()]);
+  const due = new Set();
+  let seeded = false;
+  for (const [id, m] of profiles) {
+    if (since[id] == null) { since[id] = now; seeded = true; }
+    const delay = m.delay ?? DEFAULT_UNLOAD_DELAY;
+    if (now - since[id] < delay * 60 * 1000) continue;
+    if (trimmed[id] != null && now - trimmed[id] < RETRIM_MS) continue;
+    due.add(id);
+  }
+  if (seeded) await browser.storage.local.set({ hiddenSince: since });
+  if (due.size === 0) return;
+
+  // Only tabs that really are out of sight: one Firefox refused to hide (a
+  // group straddling panels, a window's active tab) stays loaded.
+  const byPanel = await panelTabInfo(await browser.tabs.query({ hidden: true }), now);
+  const [lastActive, heats] = await Promise.all([getLastActive(), panelHeats(panels, now)]);
+
+  const toDiscard = [];
+  for (const panelId of due) {
+    const tabs = byPanel.get(panelId) || [];
+    const kept = planKeep(tabs, profiles.get(panelId), heats.get(panelId).heat, lastActive[panelId]);
+    for (const x of tabs) {
+      if (!kept.has(x.id) && !x.tab.discarded && !x.tab.audible) toDiscard.push(x.id);
+    }
+    trimmed[panelId] = now;
+  }
+  await browser.storage.local.set({ trimmedAt: trimmed });
+
+  // One by one: a single tab Firefox refuses (it became active meanwhile)
+  // must not stop the rest.
+  await Promise.all(toDiscard.map(id => browser.tabs.discard(id).catch(() => {})));
+}
+
+// For the settings page: per panel, how used it is and what its profile would
+// keep if it were hidden right now (the active panel's last-active tab being
+// the one on screen).
+async function memoryPreview() {
+  const { panels, activePanel } = await getPanels();
+  const now = Date.now();
+  const allTabs = await browser.tabs.query({});
+  const byPanel = await panelTabInfo(allTabs, now);
+  const [lastActive, heats] = await Promise.all([getLastActive(), panelHeats(panels, now)]);
+  const onScreen = allTabs.find(t => t.active && byPanel.get(activePanel)?.some(x => x.id === t.id));
+  const out = {};
+  for (const p of panels) {
+    const tabs = byPanel.get(p.id) || [];
+    const { heat, grace } = heats.get(p.id);
+    const last = p.id === activePanel ? (onScreen && onScreen.id) : lastActive[p.id];
+    const profile = sanitizeMemory({ ...(p.memory || {}), unload: true });
+    out[p.id] = {
+      heat, grace,
+      tabs: tabs.length,
+      loaded: tabs.filter(x => !x.tab.discarded).length,
+      keep: planKeep(tabs, profile, heat, last).size
+    };
+  }
+  return out;
 }
 
 async function addPanel(name, icon, color, containerId) {
   const { panels } = await getPanels();
-  const panel = { id: uid(), name: name || 'Panel', icon: icon || '📄' };
+  // `created` starts the new panel's grace period for memory profiles.
+  const panel = { id: uid(), name: name || 'Panel', icon: icon || '📄', created: Date.now() };
   if (color) panel.color = color;
   if (containerId) panel.containerId = containerId;
   panels.push(panel);
@@ -841,8 +1228,9 @@ async function reconcileTabState(tab, entry) {
 // closed since, close tabs opened since). Shared by rollback and import.
 async function applySnapshot(snapshot) {
   await savePanels(snapshot.panels);
-  // Last-active-tab memory is per-session tab ids; stale after a restore.
-  await browser.storage.local.set({ activePanel: snapshot.activePanel, lastActiveTab: {} });
+  // Last-active-tab memory and trim marks are about this session's tab ids;
+  // stale after a restore re-tags and reopens tabs.
+  await browser.storage.local.set({ activePanel: snapshot.activePanel, lastActiveTab: {}, trimmedAt: {} });
 
   const validIds = new Set(snapshot.panels.map(p => p.id));
   const fallback = snapshot.activePanel;
@@ -1189,6 +1577,7 @@ async function resetSnapshotAlarm() {
 
 browser.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) checkSnapshotDue();
+  else if (alarm.name === UNLOAD_ALARM) unloadDuePanels().catch(() => {});
 });
 
 // --- Keyboard shortcuts ---------------------------------------------------
@@ -1253,6 +1642,7 @@ async function moveTabsToPanel(tabIds, panelId) {
   const expandedIds = [...tabIdSet];
 
   await Promise.all(expandedIds.map(id => browser.sessions.setTabValue(id, 'panel', panelId)));
+  await forgetTrim([panelId]); // new tabs there: plan it again
 
   if (panelId === activePanel) {
     await browser.tabs.show(expandedIds);
@@ -1353,6 +1743,16 @@ async function rebuildTabMenu() {
     title: 'Pin on this panel',
     contexts: ['tab']
   });
+
+  // Exempt the right-clicked tab from its panel's memory profile. The check
+  // mark is synced to the tab's current state in menus.onShown below.
+  browser.menus.create({
+    id: 'houdini-keep-loaded',
+    type: 'checkbox',
+    title: 'Keep loaded when panel is hidden',
+    checked: false,
+    contexts: ['tab']
+  });
 }
 
 if (browser.menus) {
@@ -1361,6 +1761,11 @@ if (browser.menus) {
 
     if (info.menuItemId === 'houdini-pin-toggle') {
       togglePanelPin(tab);
+      return;
+    }
+
+    if (info.menuItemId === 'houdini-keep-loaded') {
+      setKeepLoaded(tab.id, info.checked === true);
       return;
     }
 
@@ -1385,14 +1790,19 @@ if (browser.menus) {
     moveTabsToPanel(tabIds, panelId);
   });
 
-  // Correct the pin-toggle label to match the right-clicked tab's current state.
+  // Correct the pin-toggle label and keep-loaded check to match the
+  // right-clicked tab's current state.
   if (browser.menus.onShown) {
     browser.menus.onShown.addListener(async (info, tab) => {
       if (!tab || !Array.isArray(info.contexts) || !info.contexts.includes('tab')) return;
-      const panelPinned = (await browser.sessions.getTabValue(tab.id, 'panelPinned')) === true;
+      const [panelPinned, keepLoaded] = await Promise.all([
+        browser.sessions.getTabValue(tab.id, 'panelPinned'),
+        browser.sessions.getTabValue(tab.id, 'keepLoaded')
+      ]);
       browser.menus.update('houdini-pin-toggle', {
-        title: panelPinned ? 'Unpin from this panel' : 'Pin on this panel'
+        title: panelPinned === true ? 'Unpin from this panel' : 'Pin on this panel'
       });
+      browser.menus.update('houdini-keep-loaded', { checked: keepLoaded === true });
       browser.menus.refresh();
     });
   }
@@ -1676,6 +2086,9 @@ browser.runtime.onMessage.addListener(async (msg) => {
       return { snapshots: snapData.snapshots || [], ...snapSettings };
     }
     case 'updateSnapshotSettings': return updateSnapshotSettings(msg.period, msg.maxSnapshots);
+    case 'getPanels':      return getPanels();
+    case 'setPanelMemory': return setPanelMemory(msg.id, msg.memory);
+    case 'memoryPreview':  return memoryPreview();
     case 'groupDiagnostics': return groupDiagnostics();
     case 'getGroupSetting': return { enabled: await getGroupSubtabs(), supported: tabGroupsSupported() };
     case 'setGroupSetting': return browser.storage.local.set({ groupSubtabs: msg.enabled === true });
@@ -1787,7 +2200,10 @@ async function reconcilePins() {
 
 // Ensure defaults exist on load, then re-apply the active panel's tint (a
 // browser restart clears theme.update styling).
-getPanels().then(({ activePanel }) => applyPanelTheme(activePanel));
+getPanels().then(({ panels, activePanel }) => {
+  applyPanelTheme(activePanel);
+  syncUnloadAlarm(panels).catch(() => {});
+});
 initSnapshotAlarm();
 rebuildTabMenu();
 reconcilePins();

@@ -83,6 +83,21 @@
     .sc-row .sc-clear { background: transparent; color: var(--danger); border: 2px solid var(--danger); }
     .sc-row .sc-clear:hover { background: color-mix(in srgb, var(--danger) 14%, transparent); }
 
+    .mem-row { padding: 10px 0; border-top: 1px solid var(--border); }
+    .mem-row:first-child { border-top: none; }
+    .mem-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .mem-title { display: flex; align-items: baseline; gap: 10px; }
+    .mem-name { font-weight: 600; }
+    .mem-heat { font-size: 11.5px; padding: 1px 8px; border-radius: 999px;
+                background: color-mix(in srgb, var(--secondary) 16%, transparent); }
+    .mem-heat:empty { display: none; }
+    .mem-preview { margin-top: 6px; font-size: 12px; opacity: .7; }
+    .mem-opts { display: flex; align-items: center; gap: 8px 18px; flex-wrap: wrap;
+                margin-top: 8px; font-size: 13px; }
+    .mem-row label { display: flex; align-items: center; gap: 6px; }
+    .mem-row input[type=number] { width: 56px; }
+    .mem-row .dim { opacity: .45; }
+
     .snap-settings { display: flex; gap: 16px; align-items: center; flex-wrap: wrap;
                      margin-bottom: 14px; }
     .snap-settings label { display: flex; align-items: center; gap: 6px; }
@@ -116,6 +131,7 @@
     <a class="cat" href="#cat-behavior">Behavior</a>
     <a class="sub" href="#appearance">Appearance</a>
     <a class="sub" href="#tab-grouping">Tab grouping</a>
+    <a class="sub" href="#memory">Memory</a>
     <a class="sub" href="#keyboard-shortcuts">Keyboard shortcuts</a>
     <a class="cat" href="#cat-data">Backup &amp; data</a>
     <a class="sub" href="#snapshots">Automatic snapshots</a>
@@ -153,6 +169,24 @@
        group (one level — a sub-tab adopts the opener's group). Flat list otherwise.</p>
     <p id="groupUnsupported" class="err" style="display:none">
       This Firefox version has no tab-groups API, so this option does nothing here.</p>
+  </div>
+
+  <h3 id="memory">Memory</h3>
+  <div class="card">
+    <p style="margin-top:0">Hidden tabs stay loaded unless their panel says otherwise. Turn on
+       <b>Unload</b> and, once that panel has been out of sight for the set number of minutes,
+       Houdini unloads the tabs you're unlikely to need. Coming back before the time is up cancels
+       it. Unloaded tabs keep their place and history and reload when you open them.</p>
+    <p><b>What stays loaded.</b> Houdini learns how you use each tab (visits of a few seconds or
+       more, and time spent on it) and each panel (time spent in it), with recent use counting
+       more. <b>Aggressive</b>, <b>Balanced</b> and <b>Relaxed</b> keep the tabs that account for
+       most of your use of the panel — a bigger share for panels you use a lot, nothing for a
+       panel you never open, and never more than about twice the square root of its tab count.
+       <b>Fixed number</b> keeps the N most visited instead. On top of that: the tab you
+       <b>last had open</b> there (optional), any tab you right-click → <b>Keep loaded when panel
+       is hidden</b>, and tabs playing audio. New panels count as in use for their first two
+       days.</p>
+    <div id="memoryList"></div>
   </div>
 
   <h3 id="keyboard-shortcuts">Keyboard shortcuts</h3>
