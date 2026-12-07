@@ -311,6 +311,14 @@ const SC_LABELS = {
 
 let recording = null; // command name currently capturing keys, or null
 
+// On macOS Firefox reads "Ctrl" as the Command key; the physical Control key
+// is "MacCtrl". getPlatformInfo() is used over navigator.platform because the
+// latter can be spoofed (e.g. privacy.resistFingerprinting).
+let isMac = false;
+const platformReady = browser.runtime.getPlatformInfo()
+  .then(info => { isMac = info.os === 'mac'; })
+  .catch(() => {});
+
 // Map a KeyboardEvent's main key to a Firefox-shortcut token, or null.
 function keyToken(e) {
   const c = e.code;
@@ -331,16 +339,17 @@ function buildShortcut(e) {
   const key = keyToken(e);
   if (!key) return { error: 'Unsupported key.' };
   const mods = [];
-  if (e.ctrlKey) mods.push('Ctrl');
+  if (e.ctrlKey) mods.push(isMac ? 'MacCtrl' : 'Ctrl');
   if (e.altKey) mods.push('Alt');
   if (e.metaKey) mods.push('Command');
   if (e.shiftKey) mods.push('Shift');
   const isFn = /^F([1-9]|1[0-2])$/.test(key);
   const hasPrimary = e.ctrlKey || e.altKey || e.metaKey;
+  const needs = isMac ? 'Needs ⌃, ⌥ or ⌘.' : 'Needs Ctrl or Alt.';
   // Firefox requires a primary modifier (Ctrl/Alt/Cmd) for non-function keys.
-  if (!isFn && !hasPrimary) return { error: 'Needs Ctrl or Alt.' };
-  // Shift alone isn't a valid primary modifier.
-  if (!isFn && mods.length === 1 && mods[0] === 'Shift') return { error: 'Needs Ctrl or Alt.' };
+  if (!isFn && !hasPrimary) return { error: needs };
+  // Firefox allows at most two modifiers (a primary plus one secondary).
+  if (mods.length > 2) return { error: 'At most two modifier keys.' };
   return { shortcut: [...mods, key].join('+') };
 }
 
@@ -359,7 +368,10 @@ function renderKeys(shortcut) {
     frag.appendChild(noneSpan('unset'));
     return frag;
   }
-  const pretty = { Period: '.', Comma: ',', Command: '⌘' };
+  const pretty = isMac
+    // On macOS a stored "Ctrl" really fires on Command.
+    ? { Period: '.', Comma: ',', Command: '⌘', Ctrl: '⌘', MacCtrl: '⌃', Alt: '⌥', Shift: '⇧' }
+    : { Period: '.', Comma: ',', Command: '⌘', MacCtrl: 'Ctrl' };
   shortcut.split('+').forEach((k, i) => {
     if (i) frag.appendChild(document.createTextNode('+'));
     const kbd = document.createElement('kbd');
@@ -374,6 +386,7 @@ async function loadShortcuts() {
     scList.innerHTML = '<p style="opacity:.5;font-size:12px;margin:0">Not supported in this browser.</p>';
     return;
   }
+  await platformReady;
   const cmds = await browser.commands.getAll();
   // Keep our known commands in a stable, sensible order.
   const order = Object.keys(SC_LABELS);
